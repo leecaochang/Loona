@@ -17,6 +17,7 @@ import tempfile
 from types import MappingProxyType
 from unittest.mock import patch
 
+from awesomeversion import AwesomeVersion
 import orjson
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -86,7 +87,9 @@ async def check(hass: HomeAssistant) -> None:
         manager_args = (lambda *args: None, [])
     hass.data[frontend.DATA_EXTRA_MODULE_URL] = frontend.UrlManager(*manager_args)
 
-    assert await lovelace.async_setup(hass, {"lovelace": {"mode": "storage"}})
+    # Each release's own schema supplies its defaults; Core 2026.12 removed the
+    # dashboard mode option and requires the resource mode default.
+    assert await lovelace.async_setup(hass, lovelace.CONFIG_SCHEMA({}))
 
     default = LovelaceStorage(hass, None)
     wall = LovelaceStorage(hass, {"id": "wall", "url_path": "wall-panel", "title": "Wall"})
@@ -360,6 +363,10 @@ async def check(hass: HomeAssistant) -> None:
         await runtime.async_set_control("registry_filtering", True)
         scope = runtime.registry_scope
         assert {parent.id, device.id} <= scope.devices
+        # Core 2026.12 serializes only requested display rows; older Core rejects the field.
+        assert runtime.registry_adapter._display_ids is (
+            AwesomeVersion(ha_const.__version__) >= AwesomeVersion("2026.12.0")
+        )
         assert area.id in scope.areas and floor.floor_id in scope.floors and label.label_id in scope.labels
         for name in baseline:
             # Fetch native baseline again after adding relationships.

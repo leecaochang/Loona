@@ -6,6 +6,7 @@ from unittest.mock import patch
 import pytest
 
 from homeassistant.components import websocket_api
+from homeassistant.components.config import entity_registry as entity_registry_config
 from homeassistant.helpers import (
     area_registry as ar,
     device_registry as dr,
@@ -391,3 +392,99 @@ async def test_below_baseline_leaves_all_registry_commands_native(loona_hass):
     ):
         adapter.install()
     assert all(table[name] is entry for name, entry in originals.items())
+
+
+def native_display_ids(hass) -> bool:
+    """Read the installed Core schema rather than assuming a release."""
+    schema = hass.data[websocket_api.DOMAIN]["config/entity_registry/list_for_display"][1]
+    if schema is False:
+        return False
+    try:
+        schema({"id": 1, "type": "config/entity_registry/list_for_display", "entity_ids": ["sensor.x"]})
+    except Exception:  # noqa: BLE001
+        return False
+    return True
+
+
+async def test_display_list_asks_core_for_scoped_rows_only(
+    loona_hass, registry_entries, make_user, make_connection
+):
+    kept, other, disabled, *_ = registry_entries
+    name = "config/entity_registry/list_for_display"
+    user = make_user(admin=True)
+    connection, output = make_connection(user)
+    baseline = request(connection, output, name)
+    scope = RegistryScope(entities=frozenset({kept.entity_id, "sensor.missing"}))
+    adapter = RegistryAdapter(
+        loona_hass, ScopePolicy(scope.entities, frozenset({user.id})), scope,
+        lambda error: pytest.fail(str(error)),
+    )
+    adapter.install()
+    supported = native_display_ids(loona_hass)
+    assert adapter._display_ids is supported
+    received = []
+    native = adapter._originals[name][0]
+
+    def spy(hass, conn, msg):
+        received.append(msg)
+        native(hass, conn, msg)
+
+    adapter._originals[name] = (spy, adapter._originals[name][1])
+    expected = {**baseline, "entities": [row for row in baseline["entities"] if row["ei"] == kept.entity_id]}
+    try:
+        assert request(connection, output, name) == expected
+        assert set(received[-1].get("entity_ids", ())) == (scope.entities if supported else set())
+        if supported:
+            # A client's own IDs narrow the scope; IDs outside it never widen it.
+            for asked, sent in (
+                ([kept.entity_id, other.entity_id], {kept.entity_id}),
+                ([other.entity_id], {other.entity_id}),
+            ):
+                connection.async_handle({"id": connection.last_id + 1, "type": name, "entity_ids": asked})
+                assert output[-1]["result"]["entities"] == [
+                    row for row in expected["entities"] if row["ei"] in asked
+                ]
+                assert set(received[-1]["entity_ids"]) == sent
+        # An empty scope never reaches Core as entity_ids=[], which means every entity.
+        adapter.set_policy(adapter.policy, RegistryScope())
+        assert request(connection, output, name)["entities"] == []
+        assert "entity_ids" not in received[-1]
+        # Unselected connections keep the native request.
+        unselected, unselected_output = make_connection(make_user(admin=True))
+        assert request(unselected, unselected_output, name) == baseline
+        assert "entity_ids" not in received[-1]
+    finally:
+        adapter.uninstall()
+
+
+async def test_display_list_without_native_ids_filters_the_full_reply(
+    loona_hass, registry_entries, make_user, make_connection
+):
+    kept, *_ = registry_entries
+    name = "config/entity_registry/list_for_display"
+    table = loona_hass.data[websocket_api.DOMAIN]
+    native, schema = table[name]
+
+    def older_core(hass, conn, msg):
+        if "entity_ids" in msg:
+            raise ValueError("extra keys not allowed")
+        native(hass, conn, msg)
+
+    older_core._ws_schema = schema
+    table[name] = (older_core, schema)
+    user = make_user(admin=True)
+    adapter = RegistryAdapter(
+        loona_hass,
+        ScopePolicy(frozenset({kept.entity_id}), frozenset({user.id})),
+        RegistryScope(entities=frozenset({kept.entity_id})),
+        lambda error: pytest.fail(str(error)),
+    )
+    with patch.object(entity_registry_config, "websocket_list_entities_for_display", older_core):
+        adapter.install()
+    try:
+        assert adapter._display_ids is False
+        connection, output = make_connection(user)
+        assert [row["ei"] for row in request(connection, output, name)["entities"]] == [kept.entity_id]
+    finally:
+        adapter.uninstall()
+        table[name] = (native, schema)

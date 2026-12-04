@@ -2,6 +2,7 @@
 
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
+import logging
 from typing import Any, cast
 
 from homeassistant.components import websocket_api
@@ -26,7 +27,12 @@ from .compatibility import (
     inspect_native_command, probe_subscription, probe_sync,
 )
 from .dependencies import DiscoveryResult
+from .schema import vol
 from .websocket import ScopePolicy
+
+_LOGGER = logging.getLogger(__name__)
+_DISPLAY = "config/entity_registry/list_for_display"
+_DISPLAY_PROBE = "sensor.loona_probe"
 
 _LISTS = {
     "config/entity_registry/list": (
@@ -34,7 +40,7 @@ _LISTS = {
         "entity_id",
         "entities",
     ),
-    "config/entity_registry/list_for_display": (
+    _DISPLAY: (
         entity_registry, "websocket_list_entities_for_display",
         "ei",
         "entities",
@@ -230,6 +236,7 @@ class RegistryAdapter:
         self._table: HandlerTable | None = None
         self._originals: dict[str, HandlerEntry] = {}
         self._owned: dict[str, HandlerEntry] = {}
+        self._display_ids = False
         self._watchers: dict[
             tuple[websocket_api.ActiveConnection, int],
             tuple[str, Callable[[], None], Callable[[], Any]],
@@ -260,12 +267,40 @@ class RegistryAdapter:
                 raise probe_error(f"Native registry behavior probe failed: {name}", err) from err
             finally:
                 connection.close()
+        display_ids = self._probe_display_ids(expected[_DISPLAY])
         self._table = cast(HandlerTable, table)
         self._originals = {name: table[name] for name in expected}
+        self._display_ids = display_ids
         for name in expected:
             handler = self._subscribe if name == "subscribe_events" else self._list
             self._owned[name] = (handler, table[name][1])
         table.update(self._owned)
+
+    def _probe_display_ids(self, native: Any) -> bool:
+        """Detect Core 2026.12's entity_ids field; older Core has no schema and ignores it."""
+        if not isinstance(getattr(native, "_ws_schema", False), vol.Schema):
+            return False
+        request = {"id": 1, "type": _DISPLAY, "entity_ids": [_DISPLAY_PROBE]}
+        connection = ProbeConnection(self.hass)
+        try:
+            probe_sync(self.hass, native, request, connection)
+            rows = validate_registry_rows(_DISPLAY, connection.result())
+            return all(row["ei"] == _DISPLAY_PROBE for row in rows)
+        except Exception as err:  # noqa: BLE001 - the response filter remains
+            _LOGGER.debug("Native display rows are filtered after serialization: %s", err)
+            return False
+        finally:
+            connection.close()
+
+    def _display_request(self, msg: dict[str, Any]) -> dict[str, Any]:
+        """Let Core serialize only scoped display rows; the response filter still applies."""
+        ids = self.scope.entities
+        if requested := msg.get("entity_ids"):
+            ids = ids.intersection(requested)
+        # Core reads an empty entity_ids list as every entity.
+        if not ids:
+            return msg
+        return {**msg, "entity_ids": list(ids)}
 
     def check_ownership(self) -> None:
         if self._table is None:
@@ -294,6 +329,8 @@ class RegistryAdapter:
         if self._table is None or self._scope_for(self.policy, connection) is None:
             native(hass, connection, msg)
         else:
+            if self._display_ids and msg["type"] == _DISPLAY:
+                msg = self._display_request(msg)
             native(
                 hass,
                 cast(
